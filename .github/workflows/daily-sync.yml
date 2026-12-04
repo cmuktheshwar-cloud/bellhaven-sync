@@ -1,0 +1,26 @@
+name: bellhaven-daily-sync
+on:
+  schedule:
+    - cron: "15 13 * * *"   # 06:15 Arizona time (UTC-7), daily
+  workflow_dispatch: {}      # manual "run now" button
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q          # don't queue proposals from broken logic
+      # The decision log must persist between runs so rejected items are never re-proposed.
+      # Here it is kept in the Actions cache; in production it would live in a shared database
+      # that the review app also uses.
+      - uses: actions/cache@v4
+        with:
+          path: state.db
+          key: bellhaven-state-${{ github.run_id }}
+          restore-keys: bellhaven-state-
+      - run: python run_pipeline.py
+        env:
+          BH_TOKEN: ${{ secrets.BH_TOKEN }}

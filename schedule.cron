@@ -1,0 +1,3 @@
+# Daily at 06:15 server time: scrape + match + queue proposals (never writes to the CRM).
+# Reviewers then approve in the app. Re-runs are safe: decided proposals are never re-queued.
+15 6 * * * cd /opt/bellhaven-sync && /opt/bellhaven-sync/.venv/bin/python run_pipeline.py >> logs/pipeline.log 2>&1
