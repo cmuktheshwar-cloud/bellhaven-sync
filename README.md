@@ -17,11 +17,18 @@ python -m venv .venv
 .venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)
 pip install -r requirements.txt
 copy .env.example .env            # then paste your token into .env
-python -m pytest -q               # 18 offline tests against a snapshot of the real data
+python -m pytest -q               # 19 offline tests against a snapshot of the real data
 python run_pipeline.py --dry-run  # see what it would propose
 python run_pipeline.py            # queue proposals
-python app.py                     # review at http://127.0.0.1:5000
+python app.py                     # review at http://127.0.0.1:5000  ("Bellhaven Account Review")
 ```
+
+The token is read from `.env` (never committed; see `.gitignore`). `state.db`, the decision log, is
+also local-only.
+
+On the live data, one run reads 35 website locations and 121 CRM accounts and produces
+**20 confident matches** (nothing to change) and **27 proposals**: 7 duplicates, 5 renames,
+4 re-parents, 4 new accounts, 2 CHOWs, 2 address fixes, 2 not-on-site, 1 CHOW link.
 
 ## What the website and CRM looked like (findings)
 
@@ -59,7 +66,13 @@ the website → closest name → lowest id (a stable tiebreak). The rest become 
 | `CHOW_LINK` | under Bellhaven, not on site, another owner already has an account at the address, old has revenue + AR | old account: only `chow_current_account` = that existing account |
 | `NOT_ON_SITE` | under Bellhaven, not on site, nothing else at the address | `status` = Needs Review + note |
 
-Every write appends a dated `[bellhaven-sync]` line to `note`, so anyone looking at the CRM can see what changed and why.
+Every re-parent, rename, address fix, duplicate, new account and not-on-site write adds a dated
+`[bellhaven-sync]` line to `note`, so anyone looking at the CRM can see what changed and why. The
+line is **appended to the note as it is in the CRM at the moment of writing**, so several approvals on
+one account (e.g. Kettering: re-parent *and* rename) and notes typed by people are all kept.
+The one exception is deliberate: on a CHOW / CHOW_LINK the old account gets only
+`chow_current_account` and nothing else, as the SOP requires. On a CHOW the new Bellhaven account
+carries the explanatory note; on a CHOW_LINK the reason is kept in the review app's decision log.
 
 ### The CHOW SOP
 
@@ -79,12 +92,38 @@ Every write appends a dated `[bellhaven-sync]` line to `note`, so anyone looking
   revenue or contacts. Survivor = *Kettering Care Centre* (Harborview, which Bellhaven acquired) by the
   tiebreak rules; re-parent + rename it, retire the other two as duplicates.
 * **Ashtabula**: CRM street is `PO Box 517`. A PO Box is often a deliberate billing address, so the
-  street fix is proposed as **low confidence**. I rejected it in review.
+  street fix is proposed as **low confidence**; a reviewer should reject it unless billing confirms the
+  PO Box is wrong.
 * **Alliance, Coldwater**: under Bellhaven, not on the site, no other record at the address. Could be a
   sale, a closure, or the website lagging, so → **Needs Review**, not Inactive.
 * `care_type` is not overwritten: the website's labels (*Short-Term Rehabilitation & Nursing*,
   *Memory Support*) map 1:1 to the CRM picklist (*Skilled Nursing*, *Memory Care*), and multi-offering
   sites don't fit a single field. The mapping is only used to fill in new accounts.
+
+## The review app (Bellhaven Account Review)
+
+`python app.py` → http://127.0.0.1:5000. It is styled like the CRM browser (same colours, table and
+status pills) so it feels like part of the same system.
+
+* **One row per proposal**: Action · Proposal · Account · Change · Confidence · Approve / Reject.
+* **Proposal** shows a plain-English heading (*Change of ownership*, *Duplicate record*, *Update name*,
+  *Move under Bellhaven* …) with the specifics underneath, e.g.
+  *'Bellhaven of Marietta' (Cedar Trail Communities → Bellhaven)*.
+* **Hover over a proposal** for a scrollable card with everything behind it: what the action means,
+  the matcher's reasons, the website and CRM records side by side, and the exact fields that will be
+  written.
+* **Account and Change use names, not ids**: *parent → Bellhaven Senior Living*,
+  *duplicate of → Kettering Care Centre*. The account id is shown underneath and links to the record in the CRM.
+* **Confidence** shows only *medium* / *low*; a blank cell means high. What lowers it:
+  a duplicate that still has revenue + AR (billing should confirm), a new account in a city that
+  already has other accounts (possible missed match), not-on-site (sold vs closed is unknown), and an
+  address fix over a PO Box.
+* **Approve** asks for confirmation before writing. **Reject** asks for an optional reason, saved with
+  the decision.
+* **Filters**: by action (with counts) and a search box for name or id. The **Decided** tab adds status
+  filters (approved / rejected / failed / stale); failed writes can be retried.
+* Times are shown in local time (stored in UTC).
+* The header states the rule: *the CRM changes only when you click Approve*.
 
 ## Safety and re-runs
 
@@ -96,14 +135,18 @@ Every write appends a dated `[bellhaven-sync]` line to `note`, so anyone looking
 * **Stale guard:** before writing, the app re-reads each account and checks the fields still hold the
   values the proposal was based on. If someone edited the record meanwhile, nothing is written.
 * Pending proposals that a later run no longer produces are marked `stale`.
+* **Notes are never overwritten:** each write re-reads the account's current note and appends one line
+  (see above).
 * Tested: `test_approve_all_then_rerun_proposes_nothing` approves everything against a fake CRM,
-  re-runs, and asserts zero new proposals.
+  re-runs, and asserts zero new proposals. `test_two_approvals_on_one_account_keep_both_note_lines`
+  approves two changes on Kettering and checks that the person's note and both audit lines survive.
 
 ## Schedule
 
 `schedule.cron` (cron entry) and `.github/workflows/daily-sync.yml` (GitHub Actions: runs the tests
-first, then the pipeline). The decision log (`state.db`) has to persist between runs; in production it
-would be a shared database that the review app also uses.
+first, then the pipeline). The workflow needs the token as a repository secret named `BH_TOKEN`
+(Settings → Secrets and variables → Actions). The decision log (`state.db`) has to persist between
+runs; in production it would be a shared database that the review app also uses.
 
 ## How I used AI, and how I checked it
 
@@ -121,6 +164,11 @@ would be a shared database that the review app also uses.
 
 ## What I'd do next
 
+* Group the review queue by facility, so a building with several proposals (Kettering has four) is
+  decided in one place.
+* Bulk approve for routine, high-confidence items, with one confirmation listing every write.
+* Put the review app behind a login before hosting it anywhere but a reviewer's own machine (CRM links
+  carry the token in the URL).
 * Track ownership history (effective dates) rather than only the current parent.
 * Alert in Slack when a run produces proposals, with a link to the queue.
 * Use phone/administrator from the website as secondary match signals.
