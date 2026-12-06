@@ -38,7 +38,8 @@ def check_expectations(crm: CRMClient, expect: dict) -> None:
 
 def _with_line(current_note: str, new_line: str) -> str:
     current = (current_note or "").rstrip()
-    if not new_line or new_line in current.splitlines():
+    # skip only an exact repeat of the last line, so the newest status line is always at the bottom
+    if not new_line or (current.splitlines() or [""])[-1] == new_line:
         return current or new_line
     return f"{current}\n{new_line}" if current else new_line
 
@@ -51,7 +52,22 @@ def _append_note(crm: CRMClient, account_id: str, proposed_note: str) -> str:
     return _with_line(_current(crm, account_id).get("note"), new_line)
 
 
-def apply_proposal(crm: CRMClient, payload: dict) -> dict:
+UNDONE_MARK = "Created in error and undone by reviewer"
+
+
+def _reusable(crm: CRMClient, account_id: str) -> bool:
+    """An account we created and later undid: still Inactive and still carrying our undo note."""
+    try:
+        a = _current(crm, account_id)
+    except Exception:
+        return False
+    return a.get("status") == "Inactive" and UNDONE_MARK in (a.get("note") or "")
+
+
+def apply_proposal(crm: CRMClient, payload: dict, reuse: dict | None = None) -> dict:
+    """`reuse` maps a create op's ref to an account an earlier, undone approval created. That account is
+    reactivated and updated instead of creating another one, so undo + approve again leaves exactly one
+    account - the same end state as approving once."""
     check_expectations(crm, payload.get("expect", {}))
     refs: dict[str, str] = {}
     log = []
@@ -59,12 +75,22 @@ def apply_proposal(crm: CRMClient, payload: dict) -> dict:
         fields = {k: (refs[v[1:]] if isinstance(v, str) and v.startswith("$") else v)
                   for k, v in op.get("fields", {}).items()}
         if op["op"] == "create":
+            ref = op.get("ref", "new")
+            old_id = (reuse or {}).get(ref)
+            if old_id and _reusable(crm, old_id):
+                line = (f"{TAG} {date.today().isoformat()}: Reactivated - approved again by reviewer after an "
+                        "earlier undo. This is a real account again; the 'created in error' line above no longer applies.")
+                fields = {**fields, "note": _with_line(_current(crm, old_id).get("note"), line)}
+                crm.update_account(old_id, fields)
+                refs[ref] = old_id
+                log.append({"op": "create", "ref": ref, "account_id": old_id, "fields": fields, "reused": True})
+                continue
             created = _unwrap(crm.create_account(fields))
             new_id = created.get("account_id") or created.get("id")
             if not new_id:
                 raise RuntimeError(f"Create returned no account id: {created}")
-            refs[op.get("ref", "new")] = new_id
-            log.append({"op": "create", "account_id": new_id, "fields": fields})
+            refs[ref] = new_id
+            log.append({"op": "create", "ref": ref, "account_id": new_id, "fields": fields})
         elif op["op"] == "patch":
             current = _current(crm, op["account_id"])
             before = {k: current.get(k) or "" for k in fields if k != "note"}
@@ -105,7 +131,8 @@ def undo_proposal(crm: CRMClient, payload: dict, result: dict) -> dict:
     * patched fields go back to their previous values (only if they still hold what we wrote -
       if someone changed them since, nothing is touched);
     * an account we created cannot be deleted (the API has no delete), so it is marked Inactive
-      with a note saying it was created in error.
+      with a note saying it was created in error. Its id is returned, and approving the proposal
+      again reuses that account (see apply_proposal's `reuse`).
     Every reverted account gets a dated note line, so the CRM shows what happened.
     """
     applied = (result or {}).get("applied", [])
@@ -128,7 +155,7 @@ def undo_proposal(crm: CRMClient, payload: dict, result: dict) -> dict:
             plan.append((op, current, None))
 
     # 2. write
-    log = []
+    log, retired = [], {}
     for op, current, before in plan:
         aid = op["account_id"]
         if op["op"] == "patch":
@@ -136,7 +163,9 @@ def undo_proposal(crm: CRMClient, payload: dict, result: dict) -> dict:
             fields = {**before, "note": _with_line(current.get("note"), f"{stamp} Undid an approved change by reviewer: {changes}.")}
         else:
             fields = {"status": "Inactive",
-                      "note": _with_line(current.get("note"), f"{stamp} Created in error and undone by reviewer - not a real account; ignore.")}
+                      "note": _with_line(current.get("note"), f"{stamp} {UNDONE_MARK} - not a real account; ignore.")}
+            retired[op.get("ref", "new")] = aid
         crm.update_account(aid, fields)
         log.append({"op": "patch", "account_id": aid, "fields": fields})
-    return {"undone": log}
+    # retired_accounts: ref -> account id, so approving again reuses these instead of creating new ones
+    return {"undone": log, "retired_accounts": retired}

@@ -306,9 +306,12 @@ def approve(key):
         return redirect(url_for("queue", action=request.form.get("action") or None, msg="Already decided.", ok=0))
     comment = request.form.get("comment", "")
     try:
-        result = apply_proposal(CRMClient(), p["payload"])
+        earlier = json.loads(p["result"]) if p.get("result") else {}
+        result = apply_proposal(CRMClient(), p["payload"], reuse=earlier.get("retired_accounts"))
         store.decide(key, "approved", comment, result)
-        return redirect(url_for("queue", action=request.form.get("action") or None, msg=f"Written to CRM: {p['title']}"))
+        reused = [op["account_id"] for op in result["applied"] if op.get("reused")]
+        extra = f" (reactivated the account from the earlier, undone approval: {', '.join(reused)})" if reused else ""
+        return redirect(url_for("queue", action=request.form.get("action") or None, msg=f"Written to CRM: {p['title']}{extra}"))
     except StaleProposal as e:
         store.decide(key, "stale", comment, {"error": str(e)})
         return redirect(url_for("queue", action=request.form.get("action") or None, msg=f"Not written - record changed since proposal: {e}", ok=0))

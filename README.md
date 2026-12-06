@@ -17,7 +17,7 @@ python -m venv .venv
 .venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)
 pip install -r requirements.txt
 copy .env.example .env            # then paste your token into .env
-python -m pytest -q               # 22 offline tests against a snapshot of the real data
+python -m pytest -q               # 25 offline tests against a snapshot of the real data
 python run_pipeline.py --dry-run  # see what it would propose
 python run_pipeline.py            # queue proposals
 python app.py                     # review at http://127.0.0.1:5000  ("Bellhaven Account Review")
@@ -128,6 +128,10 @@ status pills) so it feels like part of the same system.
   so an account the approval *created* is marked **Inactive** with a note saying it was created in
   error (the same way the brief says to retire duplicates). Undo is all-or-nothing, and it refuses to
   touch a field someone edited after the approval.
+* **Approving again after an Undo reuses that same account**: it is reactivated and updated instead of
+  creating another, so undo → approve leaves exactly one account, the same end state as approving
+  once. Its note records the history (created → undone → reactivated). It is only reused while it is
+  still Inactive with our undo note; if someone has touched it, a fresh account is created.
 * Times are shown in local time (stored in UTC).
 * The header states the rule: *the CRM changes only when you click Approve*.
 
@@ -149,6 +153,7 @@ status pills) so it feels like part of the same system.
   approves two changes on Kettering and checks that the person's note and both audit lines survive.
   `test_undo_restores_crm_and_requeues` approves one of each kind of change, undoes them all, checks
   the CRM matches its original state, and checks the next run re-queues nothing new.
+  `test_reapprove_after_undo_reuses_the_same_account` checks undo → approve never leaves a second copy.
 
 ## Schedule
 

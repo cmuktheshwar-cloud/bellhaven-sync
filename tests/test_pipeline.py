@@ -192,6 +192,37 @@ def test_undo_restores_crm_and_requeues(tmp_path):
     assert len(store.list(("pending",))) == len(props)
 
 
+def test_reapprove_after_undo_reuses_the_same_account():
+    crm = FakeCRM(FIX["accounts"])
+    props, _ = Matcher(FIX["locations"], list(crm.accounts.values()), FIX["contacts"]).run()
+    for action, target in (("CHOW", "001WSXZZB"), ("NEW_ACCOUNT", "amberly-manor")):
+        p = next(p for p in props if p["action"] == action and p["target"] == target)
+        first = apply_proposal(crm, p)
+        made = first["applied"][0]["account_id"]
+        undone = undo_proposal(crm, p, first)
+        assert crm.accounts[made]["status"] == "Inactive"
+
+        again = apply_proposal(crm, p, reuse=undone["retired_accounts"])
+        assert again["applied"][0]["account_id"] == made and again["applied"][0]["reused"]
+        acct = crm.accounts[made]
+        assert acct["status"] == "Active" and acct["parent_id"] == "P_BH"
+        assert "undone" in acct["note"] and acct["note"].count("[bellhaven-sync]") == 3   # created, undone, re-approved
+        if action == "CHOW":
+            assert crm.accounts[target]["chow_current_account"] == made
+    assert sum(aid.startswith("NEW") for aid in crm.accounts) == 2        # one per proposal, never a second copy
+
+
+def test_reuse_skipped_if_undone_account_was_touched():
+    crm = FakeCRM(FIX["accounts"])
+    props, _ = Matcher(FIX["locations"], list(crm.accounts.values()), FIX["contacts"]).run()
+    p = next(p for p in props if p["action"] == "NEW_ACCOUNT" and p["target"] == "amberly-manor")
+    first = apply_proposal(crm, p)
+    undone = undo_proposal(crm, p, first)
+    crm.accounts[first["applied"][0]["account_id"]]["status"] = "Active"   # someone revived it by hand
+    again = apply_proposal(crm, p, reuse=undone["retired_accounts"])
+    assert not again["applied"][0].get("reused")
+
+
 def test_undo_of_approval_recorded_before_undo_existed():
     """Approvals made before 'before' values were stored still undo, using the proposal's expect/evidence."""
     crm = FakeCRM(FIX["accounts"])
@@ -222,3 +253,15 @@ def test_stale_guard_blocks_overwrite():
     crm.accounts["001C1Q0G7"]["name"] = "Someone renamed it meanwhile"
     with pytest.raises(StaleProposal):
         apply_proposal(crm, p)
+
+
+def test_undo_twice_note_ends_with_latest_state():
+    crm = FakeCRM(FIX["accounts"])
+    props, _ = Matcher(FIX["locations"], list(crm.accounts.values()), FIX["contacts"]).run()
+    p = next(p for p in props if p["action"] == "NEW_ACCOUNT" and p["target"] == "amberly-manor")
+    r1 = apply_proposal(crm, p)
+    u1 = undo_proposal(crm, p, r1)
+    r2 = apply_proposal(crm, p, reuse=u1["retired_accounts"])
+    undo_proposal(crm, p, r2)
+    acct = crm.accounts[r1["applied"][0]["account_id"]]
+    assert acct["status"] == "Inactive" and "undone" in acct["note"].splitlines()[-1]
