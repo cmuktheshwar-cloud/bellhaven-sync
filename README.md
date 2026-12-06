@@ -17,7 +17,7 @@ python -m venv .venv
 .venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)
 pip install -r requirements.txt
 copy .env.example .env            # then paste your token into .env
-python -m pytest -q               # 19 offline tests against a snapshot of the real data
+python -m pytest -q               # 22 offline tests against a snapshot of the real data
 python run_pipeline.py --dry-run  # see what it would propose
 python run_pipeline.py            # queue proposals
 python app.py                     # review at http://127.0.0.1:5000  ("Bellhaven Account Review")
@@ -121,7 +121,13 @@ status pills) so it feels like part of the same system.
 * **Approve** asks for confirmation before writing. **Reject** asks for an optional reason, saved with
   the decision.
 * **Filters**: by action (with counts) and a search box for name or id. The **Decided** tab adds status
-  filters (approved / rejected / failed / stale); failed writes can be retried.
+  filters (approved / rejected / failed / stale).
+* **Changed your mind?** On the Decided tab, a rejected / stale / failed item has **Back to queue**
+  (nothing was written, so it just returns). An approved item has **Undo**: the CRM fields go back to
+  the values they had before the approval, and the item returns to the queue. The API has no delete,
+  so an account the approval *created* is marked **Inactive** with a note saying it was created in
+  error (the same way the brief says to retire duplicates). Undo is all-or-nothing, and it refuses to
+  touch a field someone edited after the approval.
 * Times are shown in local time (stored in UTC).
 * The header states the rule: *the CRM changes only when you click Approve*.
 
@@ -137,9 +143,12 @@ status pills) so it feels like part of the same system.
 * Pending proposals that a later run no longer produces are marked `stale`.
 * **Notes are never overwritten:** each write re-reads the account's current note and appends one line
   (see above).
+* **Every write records the values it replaced**, which is what makes Undo possible.
 * Tested: `test_approve_all_then_rerun_proposes_nothing` approves everything against a fake CRM,
   re-runs, and asserts zero new proposals. `test_two_approvals_on_one_account_keep_both_note_lines`
   approves two changes on Kettering and checks that the person's note and both audit lines survive.
+  `test_undo_restores_crm_and_requeues` approves one of each kind of change, undoes them all, checks
+  the CRM matches its original state, and checks the next run re-queues nothing new.
 
 ## Schedule
 

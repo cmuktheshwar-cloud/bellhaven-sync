@@ -108,6 +108,13 @@ class Store:
                         (status, now(), comment, json.dumps(result) if result else None, key))
         self.db.commit()
 
+    def reopen(self, key: str, note: dict | None = None) -> None:
+        """Put a decided proposal back in the review queue. `note` (e.g. what an undo reverted) is kept
+        in `result` so the reviewer can still see it while the item is pending."""
+        self.db.execute("UPDATE proposals SET status='pending', decided_at=NULL, decision_comment=NULL, result=? WHERE key=?",
+                        (json.dumps(note) if note else None, key))
+        self.db.commit()
+
     def log_run(self, **kw) -> None:
         self.db.execute("INSERT INTO runs(started_at,finished_at,locations,accounts,new_proposals,skipped_decided,summary)"
                         " VALUES (:started_at,:finished_at,:locations,:accounts,:new_proposals,:skipped_decided,:summary)", kw)

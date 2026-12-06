@@ -4,6 +4,7 @@ A reviewer sees each proposed change with its evidence and approves or rejects i
 Approve -> written to the CRM through the API. Reject -> recorded, never re-proposed.
 Nothing is written without an approval click.
 """
+import json
 import re
 from collections import Counter
 from datetime import datetime, timezone
@@ -11,7 +12,7 @@ from datetime import datetime, timezone
 from flask import Flask, redirect, render_template_string, request, url_for
 
 from bellhaven import config
-from bellhaven.apply import StaleProposal, apply_proposal
+from bellhaven.apply import StaleProposal, apply_proposal, undo_proposal
 from bellhaven.crm import CRMClient
 from bellhaven.store import Store
 
@@ -118,7 +119,15 @@ PAGE = """
    </form></td>
    {% else %}
    <td><span class="status s-{{p.status}}">{{p.status}}</span>
-    {% if p.status=='failed' %}<form method="post" action="{{url_for('retry',key=p.key)}}" style="display:inline"><button class="no">Retry</button></form>{% endif %}</td>
+    <form method="post" action="{{url_for('reopen',key=p.key)}}" style="display:inline;margin-left:6px">
+     <input type="hidden" name="status" value="{{st or ''}}">
+     {% if p.status=='approved' %}
+     <button class="no" title="Reverse this change in the CRM and put it back in the review queue"
+      onclick="return confirm('Undo this approval?\n\nThe CRM fields go back to their previous values. An account this approval created cannot be deleted (the API has no delete), so it will be marked Inactive with a note.\n\nThe proposal then goes back to the review queue.')">Undo</button>
+     {% else %}
+     <button class="no" title="Nothing was written to the CRM; put it back in the review queue">Back to queue</button>
+     {% endif %}
+    </form></td>
    <td class="muted">{{p.decided_at|localtime}}{% if p.decision_comment %} · “{{p.decision_comment}}”{% endif %}</td>
    {% endif %}
   </tr>
@@ -286,7 +295,8 @@ def queue():
 
 @app.get("/history")
 def history():
-    return _render("history", store.list(("approved", "rejected", "failed", "stale")))
+    return _render("history", store.list(("approved", "rejected", "failed", "stale")),
+                   request.args.get("msg"), request.args.get("ok", "1") == "1")
 
 
 @app.post("/p/<key>/approve")
@@ -315,11 +325,26 @@ def reject(key):
     return redirect(url_for("queue", action=request.form.get("action") or None, msg=f"Rejected: {p['title'] if p else key}"))
 
 
-@app.post("/p/<key>/retry")
-def retry(key):
-    store.db.execute("UPDATE proposals SET status='pending', decided_at=NULL, result=NULL WHERE key=? AND status='failed'", (key,))
-    store.db.commit()
-    return redirect(url_for("queue"))
+@app.post("/p/<key>/reopen")
+def reopen(key):
+    """Move a decided proposal back to the review queue.
+    Approved -> first undo the CRM write (see apply.undo_proposal). Otherwise nothing was written."""
+    p = store.get(key)
+    back = lambda msg, ok=1: redirect(url_for("history", status=request.form.get("status") or None, msg=msg, ok=ok))
+    if not p or p["status"] == "pending":
+        return back("Already in the review queue.", 0)
+    if p["status"] != "approved":
+        store.reopen(key)
+        return redirect(url_for("queue", msg=f"Back in the queue: {p['title']}"))
+    result = json.loads(p["result"]) if p.get("result") else None
+    try:
+        undone = undo_proposal(CRMClient(), p["payload"], result)
+    except StaleProposal as e:
+        return back(f"Not undone - {e}", 0)
+    except Exception as e:  # API error etc.
+        return back(f"Undo failed, nothing marked: {e}", 0)
+    store.reopen(key, {"previously_approved": p["decided_at"], **undone})
+    return redirect(url_for("queue", msg=f"Undone in the CRM and back in the queue: {p['title']}"))
 
 
 if __name__ == "__main__":

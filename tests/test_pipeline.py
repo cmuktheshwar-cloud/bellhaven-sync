@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from bellhaven.apply import StaleProposal, apply_proposal
+from bellhaven.apply import StaleProposal, apply_proposal, undo_proposal
 from bellhaven.matcher import Matcher, has_billing_history
 from bellhaven.normalize import names_equivalent, street_key
 from bellhaven.scraper import parse_detail
@@ -163,6 +163,56 @@ def test_two_approvals_on_one_account_keep_both_note_lines():
     assert lines[0] == "Written by a person."
     assert any("Re-parented" in l for l in lines) and any("Renamed" in l for l in lines)
     assert len(lines) == 3
+
+
+def test_undo_restores_crm_and_requeues(tmp_path):
+    crm, store = FakeCRM(FIX["accounts"]), Store(tmp_path / "s.db")
+    original = copy.deepcopy(crm.accounts)
+    props, _ = Matcher(FIX["locations"], list(crm.accounts.values()), FIX["contacts"]).run()
+    store.sync(props)
+    picked = [p for p in store.list(("pending",)) if (p["action"], p["target"]) in {
+        ("CHOW", "001WSXZZB"), ("RENAME", "001CAE2X4"), ("REPARENT", "001CAE2X4"),
+        ("DUPLICATE", "001LTSN24"), ("NOT_ON_SITE", "0017DTQP7"), ("NEW_ACCOUNT", "amberly-manor")}]
+    assert len(picked) == 6
+    for p in picked:
+        store.decide(p["key"], "approved", "", apply_proposal(crm, p["payload"]))
+    for p in reversed(store.list(("approved",))):
+        undo_proposal(crm, p["payload"], p["result"])
+        store.reopen(p["key"])
+
+    for aid, before in original.items():                              # every tracked field is back
+        for k in ("name", "parent_id", "status", "chow_current_account", "duplicate_of_account", "billing_street"):
+            assert crm.accounts[aid].get(k) == before.get(k), (aid, k)
+    created = [a for aid, a in crm.accounts.items() if aid.startswith("NEW")]
+    assert created and all(a["status"] == "Inactive" and "undone" in a["note"] for a in created)
+
+    # the next run proposes the same items again and they are simply pending - nothing new, nothing lost
+    props2, _ = Matcher(FIX["locations"], list(crm.accounts.values()), FIX["contacts"]).run()
+    assert store.sync(props2)["new"] == 0
+    assert len(store.list(("pending",))) == len(props)
+
+
+def test_undo_of_approval_recorded_before_undo_existed():
+    """Approvals made before 'before' values were stored still undo, using the proposal's expect/evidence."""
+    crm = FakeCRM(FIX["accounts"])
+    props, _ = Matcher(FIX["locations"], list(crm.accounts.values()), FIX["contacts"]).run()
+    p = next(p for p in props if p["action"] == "CHOW" and p["target"] == "001CRBLFT")
+    result = apply_proposal(crm, p)
+    for op in result["applied"]:
+        op.pop("before", None)
+    undo_proposal(crm, p, result)
+    assert crm.accounts["001CRBLFT"]["chow_current_account"] == ""
+
+
+def test_undo_refuses_when_record_changed_after_approval():
+    crm = FakeCRM(FIX["accounts"])
+    props, _ = Matcher(FIX["locations"], list(crm.accounts.values()), FIX["contacts"]).run()
+    p = next(p for p in props if p["action"] == "RENAME" and p["target"] == "001C1Q0G7")
+    result = apply_proposal(crm, p)
+    crm.accounts["001C1Q0G7"]["name"] = "Edited by someone after approval"
+    with pytest.raises(StaleProposal):
+        undo_proposal(crm, p, result)
+    assert crm.accounts["001C1Q0G7"]["name"] == "Edited by someone after approval"
 
 
 def test_stale_guard_blocks_overwrite():
